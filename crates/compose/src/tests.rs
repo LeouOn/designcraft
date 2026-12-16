@@ -10166,6 +10166,69 @@ fn tracked_lines(text: &str, width: f64, para: ParaAttrs, tracking: f64) -> Vec<
     all_lines(&cs).into_iter().cloned().collect()
 }
 
+// Invented syllables. Measure in the active font so the test also works with fallback glyphs.
+fn tibetan_lines(text: &str, fits: &str, check: impl Fn(&[&str])) {
+    assert!(text.starts_with(fits));
+    let wide = tracked_lines(text, 1e5, ParaAttrs::default(), 0.0);
+    let width = wide[0].glyphs.iter().filter(|g| g.byte < fits.len()).map(|g| g.adv).sum();
+    for composer in [Composer::Paragraph, Composer::SingleLine] {
+        for align in [Align::Left, Align::LeftJustified] {
+            let para = ParaAttrs { composer: Some(composer), align: Some(align), ..Default::default() };
+            let lines = tracked_lines(text, width, para, 0.0);
+            assert!(lines.iter().all(|l| !l.hyphenated), "{composer:?} {align:?} {text}");
+            let parts: Vec<_> = lines.iter().map(|l| &text[l.range.clone()]).collect();
+            assert_eq!(parts.concat(), text, "{composer:?} {align:?}");
+            check(&parts);
+        }
+    }
+}
+
+#[test]
+fn tibetan_wraps_at_tshegs_and_ordinary_spaces() {
+    tibetan_lines("ཀག་ཀག་ཀག་ཀག་", "ཀག་ཀ", |lines| {
+        assert!(lines.len() > 1 && lines.iter().all(|line| *line == "ཀག་"), "{lines:?}");
+    });
+    tibetan_lines("ཀག་། ཁག་།", "ཀག་། ཁ", |lines| {
+        assert_eq!(lines, ["ཀག་། ", "ཁག་།"]);
+    });
+}
+
+#[test]
+fn tibetan_keeps_marks_and_nonbreaking_separators_with_the_syllable() {
+    for mark in ('\u{0f0b}'..='\u{0f14}').chain([')', '”', '】', '༻', '.', '…', '"', '\'']) {
+        let text = format!("ཀག་ཁ་{mark}");
+        tibetan_lines(&text, "ཀག་ཁ་", |lines| assert_eq!(lines, ["ཀག་", &text["ཀག་".len()..]]));
+    }
+    for (text, fits) in [("ཀག་ཁ༌ག", "ཀག་ཁ༌"), ("ཀག་ཁ་\u{a0}ག", "ཀག་ཁ་")] {
+        tibetan_lines(text, fits, |lines| assert_eq!(lines, ["ཀག་", &text["ཀག་".len()..]]));
+    }
+}
+
+#[test]
+fn tibetan_emergency_breaks_only_split_an_overwide_syllable() {
+    // A following mark or a joined syllable can make the line overfull even when
+    // the syllable itself fits. Neither permits a break between its letters.
+    for (text, fits) in [
+        ("ཀ་།", "ཀ་"),
+        ("ཀག་།", "ཀག་"),
+        ("ཀག་)", "ཀག་"),
+        ("ཀག༌ཀག", "ཀག༌"),
+        // The space itself must not count towards either syllable's width.
+        ("ཀག\u{a0}ཀག", "ཀག"),
+        ("ཀག\u{a0}ཀག", "ཀག\u{a0}"),
+        ("ཀག་\u{a0}ཀག", "ཀག་"),
+    ] {
+        tibetan_lines(text, fits, |lines| assert_eq!(lines, [text]));
+    }
+    // Even in an overwide syllable, a subjoined letter and vowel stay with their base.
+    tibetan_lines("ཀགཀྱིགཀག་", "ཀགཀ", |lines| {
+        assert!(lines.len() > 1 && lines.iter().any(|line| line.contains("ཀྱི")), "{lines:?}");
+    });
+    tibetan_lines("ཀགཀགཀག་།", "ཀགཀག", |lines| {
+        assert!(lines.len() > 1 && lines.last().unwrap().ends_with("ག་།"), "{lines:?}");
+    });
+}
+
 #[test]
 fn a_word_longer_than_the_line_breaks_at_the_column_edge() {
     use designcraft_doc::Composer;

@@ -9,9 +9,9 @@
 //! ([`TIER_COST`]), so the composer prefers word-space changes, then hyphenation, then letter
 //! spacing, then glyph scaling.
 
-use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
+use unicode_properties::{GeneralCategory, GeneralCategoryGroup, UnicodeGeneralCategory};
 
-use crate::shape::{Glyph, SOFT_HYPHEN};
+use crate::shape::{Glyph, NBSP, SOFT_HYPHEN};
 
 /// One line chosen by a breaker: glyphs `start..end` are visible; `next` is where the next line starts.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -337,23 +337,55 @@ pub(crate) fn cjk_pair(a: &Glyph, b: &Glyph, korean_char_breaks: bool) -> bool {
     cjk(a) || cjk(b)
 }
 
-/// [`cjk_break_between`] for glyphs `a` and `b` (see [`cjk_pair`]).
-fn cjk_break(a: &Glyph, b: &Glyph, sp: &Spacing) -> bool {
+const TSHEG: char = '\u{0f0b}';
+const NONBREAKING_TSHEG: char = '\u{0f0c}';
+
+fn is_tibetan(c: char) -> bool {
+    matches!(c, '\u{0f00}'..='\u{0fff}')
+}
+
+/// Even an emergency break must keep a Tibetan stack, its tsheg and any following shad
+/// together. The kinsoku list also covers common stops and commas outside Unicode Pe/Pf.
+fn tibetan_keeps(a: &Glyph, b: &Glyph) -> bool {
+    use GeneralCategory::{ClosePunctuation, EnclosingMark, FinalPunctuation, NonspacingMark, SpacingMark};
+    (is_tibetan(a.ch) || is_tibetan(b.ch))
+        && (a.byte == b.byte
+            || matches!(a.ch, NONBREAKING_TSHEG | NBSP)
+            || matches!(b.ch, TSHEG..='\u{0f14}' | NBSP | '…' | '"' | '\'')
+            || matches!(b.ch.general_category(), ClosePunctuation | FinalPunctuation | NonspacingMark | SpacingMark | EnclosingMark)
+            || (!is_tibetan(b.ch) && !kinsoku_allows(a.ch, b.ch)))
+}
+
+/// Measure each syllable through its tsheg, even when the line cannot break there.
+/// A following shad or nonbreaking space cannot make a fitting syllable splittable.
+fn tibetan_syllable_boundary(a: &Glyph, b: &Glyph) -> bool {
+    matches!(a.ch, TSHEG | NONBREAKING_TSHEG)
+        || (a.ch == NBSP && is_tibetan(b.ch))
+        || (is_tibetan(a.ch) && matches!(b.ch, NBSP | '\u{0f0d}'..='\u{0f14}'))
+}
+
+fn can_break_after(a: &Glyph, b: &Glyph) -> bool {
+    !a.no_break && a.break_after != Some(false) && !tibetan_keeps(a, b)
+}
+
+/// Unspaced word boundaries, shared by both composers and the ragged overrun allowance.
+fn word_break(a: &Glyph, b: &Glyph, sp: &Spacing) -> bool {
+    if let Some(allowed) = a.break_after {
+        return allowed;
+    }
+    if a.ch == TSHEG {
+        return !is_forced(b.ch) && b.ch != SOFT_HYPHEN;
+    }
     cjk_pair(a, b, sp.korean_char_breaks) && kinsoku_allows(a.ch, b.ch)
 }
 
 /// Is the boundary between `a` and `b` a word boundary for the ragged overrun allowance? A CJK
-/// character is a word of its own (the text may break between any two), as is a place the
+/// character or a Tibetan syllable counts as a word of its own, as does a place the
 /// paragraph marks with an explicit `break_after`. A hyphenation point, or a break at an explicit
 /// hyphen or slash, stays inside its word: the allowance measures the word, and such a point only
 /// divides it when the line must break there.
 fn overrun_word_break(a: &Glyph, b: &Glyph, sp: &Spacing) -> bool {
-    !b.is_space()
-        && !is_forced(b.ch)
-        && b.ch != SOFT_HYPHEN
-        && !a.no_break
-        && a.break_after != Some(false)
-        && (a.break_after == Some(true) || cjk_break(a, b, sp))
+    !b.is_space() && !is_forced(b.ch) && b.ch != SOFT_HYPHEN && can_break_after(a, b) && word_break(a, b, sp)
 }
 
 /// A space the line may break at. The Single-line Composer measures any other space as a box, so
@@ -576,21 +608,18 @@ fn items(text: &str, glyphs: &[Glyph], hyph_after: &[bool], emergency_after: &[b
         it.push(bx);
         ig.push(i);
         let next_is_space = glyphs.get(i + 1).is_none_or(|n| n.is_space());
-        if i + 1 < n && !next_is_space && !g.no_break && g.break_after != Some(false) {
+        if i + 1 < n && !next_is_space && can_break_after(g, &glyphs[i + 1]) {
             if matches!(g.ch, '-' | '\u{2010}') {
                 let mut p = Item::penalty(0.0, 50.0, true);
                 p.hang = right_hang(g, sp);
                 p.edge_elastic = crate::mojikumi::end_elastic(g, sp.justify, !sp.push_out_only());
                 push_inword(&mut it, &mut ig, p, i + 1, sp);
-            } else if matches!(g.ch, '\u{2013}' | '\u{2014}' | '/')
-                || dot_break(text, glyphs, i)
-                || g.break_after.unwrap_or_else(|| cjk_break(g, &glyphs[i + 1], sp))
-            {
+            } else if matches!(g.ch, '\u{2013}' | '\u{2014}' | '/') || dot_break(text, glyphs, i) || word_break(g, &glyphs[i + 1], sp) {
                 let mut p = Item::penalty(0.0, 0.0, false);
                 p.hang = right_hang(g, sp);
                 p.edge_elastic = crate::mojikumi::end_elastic(g, sp.justify, !sp.push_out_only());
                 push_inword(&mut it, &mut ig, p, i + 1, sp);
-            } else if hyph_after[i] {
+            } else if hyph_after[i] && !is_tibetan(g.ch) {
                 let hw = hyphen_width(g, &mut hy_cache);
                 let mut p = Item::penalty(hw, sp.hyphen_penalty, true);
                 p.auto = true;
@@ -700,32 +729,29 @@ fn overlong_words(items: &[Item], ig: &[usize], glyphs: &[Glyph], measure: f64) 
                 let g = ig.get(k).copied().unwrap_or(0);
                 seg = Some(seg.map_or((g, g), |(a, _)| (a, g)));
                 w += it.w - it.sh.iter().sum::<f64>();
-            }
-            Kind::Penalty if it.p >= INF => {}
-            Kind::Glue | Kind::Penalty => {
-                if let Some((a, b)) = seg.take()
-                    && w > measure + FIT_EPS
-                {
-                    let marks = out.get_or_insert_with(|| vec![false; glyphs.len()]);
-                    for i in a..b {
-                        let (Some(g), Some(next)) = (glyphs.get(i), glyphs.get(i + 1)) else { continue };
-                        // Glyphs of one source character (an automatic page number's digits, a
-                        // multi-glyph cluster) stay together, as InDesign keeps them.
-                        let one_char = next.byte == g.byte && (next.len == 0 || next.len == g.len);
-                        let ok = !g.no_break
-                            && !one_char
-                            && g.break_after != Some(false)
-                            && next.ch != SOFT_HYPHEN
-                            && !is_forced(next.ch)
-                            && kinsoku_allows(g.ch, next.ch);
-                        if let Some(m) = marks.get_mut(i) {
-                            *m = ok;
-                        }
-                    }
+                if !matches!((glyphs.get(g), glyphs.get(g + 1)), (Some(a), Some(b)) if tibetan_syllable_boundary(a, b)) {
+                    continue;
                 }
-                w = 0.0;
+            }
+            Kind::Penalty if it.p >= INF => continue,
+            Kind::Glue | Kind::Penalty => {}
+        }
+        if let Some((a, b)) = seg.take()
+            && w > measure + FIT_EPS
+        {
+            let marks = out.get_or_insert_with(|| vec![false; glyphs.len()]);
+            for i in a..b {
+                let (Some(g), Some(next)) = (glyphs.get(i), glyphs.get(i + 1)) else { continue };
+                // Glyphs of one source character (an automatic page number's digits, a
+                // multi-glyph cluster) stay together, as InDesign keeps them.
+                let one_char = next.byte == g.byte && (next.len == 0 || next.len == g.len);
+                let ok = can_break_after(g, next) && !one_char && next.ch != SOFT_HYPHEN && !is_forced(next.ch) && kinsoku_allows(g.ch, next.ch);
+                if let Some(m) = marks.get_mut(i) {
+                    *m = ok;
+                }
             }
         }
+        w = 0.0;
     }
     out
 }
@@ -1113,16 +1139,39 @@ fn breaks_from_positions(items: &[Item], ig: &[usize], glyphs: &[Glyph], chain: 
     out
 }
 
-/// Where a line with no break opportunity before glyph `i` (a word wider than the measure) is
-/// split: before `i`, or earlier where kinsoku forbids that (no line starts with closing
-/// punctuation).
-fn emergency_split(glyphs: &[Glyph], start: usize, i: usize) -> usize {
-    let allowed = |j: usize| matches!((glyphs.get(j.wrapping_sub(1)), glyphs.get(j)), (Some(a), Some(b)) if kinsoku_allows(a.ch, b.ch));
-    (start + 1..=i).rev().find(|&j| allowed(j)).unwrap_or(i)
+/// Take the last legal break, or split an overwide word at a safe boundary. If the
+/// line holds only an indivisible Tibetan stack and its marks, let it overrun.
+fn greedy_overflow(
+    sp: &Spacing,
+    width: f64,
+    last_ok: Option<(usize, bool)>,
+    last_space: Option<(usize, f64)>,
+    glyphs: &[Glyph],
+    from: usize,
+    i: usize,
+) -> Option<(usize, bool)> {
+    if let Some((end, hyphen)) = last_ok {
+        // Hyphenation zone: break before the word if that leaves little space.
+        if hyphen
+            && !sp.justify
+            && sp.hyph_zone > 0.0
+            && let Some((pos, x)) = last_space
+            && width - x < sp.hyph_zone
+        {
+            return Some((pos, false));
+        }
+        return Some((end, hyphen));
+    }
+    let allowed = |j: usize| {
+        let (a, b) = (&glyphs[j - 1], &glyphs[j]);
+        kinsoku_allows(a.ch, b.ch) && !tibetan_keeps(a, b)
+    };
+    let end = (from + 1..=i).rev().find(|&j| allowed(j)).or_else(|| (!tibetan_keeps(&glyphs[i - 1], &glyphs[i])).then_some(i))?;
+    Some((end, false))
 }
 
 /// Where the trailing word of the ragged overrun allowance starts on the line: at the last space,
-/// or after it at the last word break (a CJK character boundary) when one follows the space.
+/// or at a later word break, such as a Tibetan tsheg or a CJK character boundary.
 fn trailing_word_base(last_space: Option<(usize, f64)>, last_word_break: Option<(usize, f64)>) -> Option<f64> {
     last_space.map(|(space_g, space_x)| match last_word_break {
         Some((word_g, word_x)) if word_g > space_g => word_x,
@@ -1168,9 +1217,11 @@ pub fn greedy(
         let mut last_natural: Option<(usize, bool)> = None;
         let mut last_ok: Option<(usize, bool)> = None; // (break position = end glyph, hyphen)
         let mut last_space: Option<(usize, f64)> = None; // (break position, line width there)
-        // The last non-space word break (a CJK character boundary), as (break position, line
+        // The last non-space word break (e.g. after a tsheg), as (break position, line
         // width there): the trailing word starts there, not at an earlier space.
         let mut last_word_break: Option<(usize, f64)> = None;
+        // A syllable following a nonbreaking separator only splits if it alone is too wide.
+        let (mut split_from, mut syllable_base) = (start, 0.0);
         let mut i = start;
         let mut brk: Option<(usize, bool, bool)> = None;
         // The last glyph before `i` that is not a soft hyphen, kept as `i` advances.
@@ -1211,6 +1262,10 @@ pub fn greedy(
             let trailing_base = trailing_word_base(last_space, last_word_break);
             let trailing_allowance = if sp.justify || has_tabs { 0.0 } else { trailing_base.map_or(0.0, |base| (x + adv - hang_r - base).max(0.0)) };
             let fit_eps = FIT_EPS.max(0.01 * trailing_allowance);
+            if i > start && tibetan_syllable_boundary(&glyphs[i - 1], g) {
+                split_from = i;
+                syllable_base = x - shrink;
+            }
             if sp.kinsoku_cjk
                 && sp.kinsoku_priority == 2
                 && x + adv - hang_r > w + fit_eps
@@ -1219,24 +1274,20 @@ pub fn greedy(
                 brk = Some((end, hyphen, false));
                 break;
             }
-            if x + adv - hang_r > w + available.max(0.0) + fit_eps
-                && i > start
-                && (last_ok.is_some() || glyphs.get(i - 1).is_none_or(|p| p.break_after != Some(false) && !p.no_break))
-            {
-                // Overflow: break at the last opportunity, else before this glyph.
-                brk = Some(match last_ok {
-                    // Hyphenation zone: break before the word if that leaves little space.
-                    Some((_, true)) if !sp.justify && sp.hyph_zone > 0.0 && last_space.is_some_and(|(_, xs)| w - xs < sp.hyph_zone) => {
-                        (last_space.map_or(i, |s| s.0), false, false)
-                    }
-                    Some((p, h)) => (p, h, false),
-                    None => (emergency_split(glyphs, start, i), false, false),
-                });
-                break;
+            let limit = w + available.max(0.0) + fit_eps;
+            let may_split =
+                i > split_from && x + adv - hang_r - syllable_base > limit && !glyphs[i - 1].no_break && glyphs[i - 1].break_after != Some(false);
+            if i > start && x + adv - hang_r > limit && (last_ok.is_some() || may_split) {
+                if let Some((end, hyphen)) = greedy_overflow(sp, w, last_ok, last_space, glyphs, split_from, i) {
+                    brk = Some((end, hyphen, false));
+                    break;
+                }
+                // Don't search the same run of inseparable marks again.
+                split_from = i;
             }
             x += adv;
             shrink += sp.box_elastic(g, glyphs.get(i + 1)).1.iter().sum::<f64>();
-            if i + 1 < n && !glyphs[i + 1].is_space() && !g.no_break && g.break_after != Some(false) {
+            if i + 1 < n && !glyphs[i + 1].is_space() && can_break_after(g, &glyphs[i + 1]) {
                 if g.ch == SOFT_HYPHEN {
                     if may_hyphenate(hyphens) {
                         // Line layout draws the hyphen after `line.last()`, this soft hyphen, in its
@@ -1251,14 +1302,14 @@ pub fn greedy(
                     }
                 } else if matches!(g.ch, '-' | '\u{2010}' | '\u{2013}' | '\u{2014}' | '/')
                     || dot_break(text, glyphs, i)
-                    || g.break_after.unwrap_or_else(|| cjk_break(g, &glyphs[i + 1], sp))
+                    || word_break(g, &glyphs[i + 1], sp)
                 {
                     last_word_break = word_break_after(last_word_break, g, &glyphs[i + 1], i + 1, x, sp);
                     last_ok = Some((i + 1, false));
                     if x - hang_r <= w + FIT_EPS {
                         last_natural = last_ok;
                     }
-                } else if hyph_after[i] && may_hyphenate(hyphens) {
+                } else if hyph_after[i] && !is_tibetan(g.ch) && may_hyphenate(hyphens) {
                     let hw = hyphen_width(g, &mut hy_cache);
                     let hy = (hw - hyphen_hang(g, hw, sp)).max(0.0);
                     if x + hy <= w + shrink + FIT_EPS {
