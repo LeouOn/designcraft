@@ -1025,6 +1025,16 @@ fn shape_run_raw(
                                 let top = (o.h + y).max(0.0);
                                 (g.ascent, g.typo_ascent, g.cap, g.xh) = (top, top, top, top);
                                 g.descent = (-y).max(0.0);
+                                if auto {
+                                    // Horizontal auto leading keeps the type's extra space above
+                                    // the box. Only its height above the baseline increases the
+                                    // incoming step, including a Leading first baseline.
+                                    if sub.vertical {
+                                        g.leading = g.leading.max(top + g.descent);
+                                    } else {
+                                        g.leading += (top - p.size).max(0.0);
+                                    }
+                                }
                             }
                             // Pushes its line down by its height and spacing.
                             None => {
@@ -1032,10 +1042,8 @@ fn shape_run_raw(
                                 g.typo_ascent += o.h + o.space;
                                 g.cap += o.h + o.space;
                                 g.xh += o.h + o.space;
+                                g.leading = g.leading.max(g.ascent + g.descent);
                             }
-                        }
-                        if auto || o.y_offset.is_none() {
-                            g.leading = g.leading.max(g.ascent + g.descent);
                         }
                     }
                     out.push(g);

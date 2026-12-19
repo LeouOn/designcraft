@@ -2668,12 +2668,15 @@ fn fit_line(input: LineFitInput<'_>) -> LineFit {
     let note_column = NoteColumn { frame_index: cur.fi, column_index: cur.col, width: col_w, frame: f };
     let reserve = notes.reserve(doc, note_column, &line_notes, opts);
     let reserve = if cur.last_baseline.is_none() { notes.reserve(doc, note_column, &[], opts) } else { reserve };
-    let fit_descent =
-        if f.opts.path.is_some() || f.vertical || reserve > 0.0 || line_glyphs.iter().any(|g| sub_objects.get(&g.byte).is_some_and(|o| !o.custom)) {
-            desc
-        } else {
-            0.0
-        };
+    // On a later text line an inline picture can hang below the bottom just
+    // like a descender. Keep the full extent for objects on the first line
+    // of a column, object-only lines and above-line objects.
+    let mut objects = line_glyphs.iter().filter_map(|g| sub_objects.get(&g.byte)).filter(|o| !o.custom).peekable();
+    let needs_clearance = objects.peek().is_some()
+        && (cur.last_baseline.is_none()
+            || objects.any(|o| o.y_offset.is_none())
+            || !line_glyphs.iter().any(|g| g.ch != designcraft_doc::OBJECT_MARK && !g.hidden_text && !g.ch.is_whitespace()));
+    let fit_descent = if f.opts.path.is_some() || f.vertical || reserve > 0.0 || needs_clearance { desc } else { 0.0 };
     // A text area with no height (insets that fill the frame) holds no line, even one whose first
     // baseline is on its top.
     let fits = f.area.height() > 0.0 && baseline + fit_descent <= col.y1 - reserve + 0.01 && !capped;
@@ -4276,11 +4279,19 @@ fn compose_run(
             }
         }
         if cur.last_baseline.is_some() {
-            // Same style as the previous paragraph with a same-style spacing: it replaces space after + before.
-            let same_style = pi.checked_sub(1).and_then(|p| story.paras.get(p)).is_some_and(|prev| prev.style == pf.style && prev.table.is_none());
-            match pp.same_para_style_spacing {
-                Some(gap) if same_style => cur.pending = gap,
-                _ => cur.pending += if text_above { pp.space_before.max(pp.span_space_before) } else { pp.space_before },
+            // A same-style override on the incoming paragraph alone does not
+            // cancel its space before. Resolve the previous style only when
+            // the two local settings differ.
+            if let Some(gap) = pp.same_para_style_spacing
+                && let Some(prev) = pi.checked_sub(1).and_then(|p| story.paras.get(p))
+                && prev.style == pf.style
+                && prev.table.is_none()
+                && (prev.para.same_para_style_spacing == pf.para.same_para_style_spacing
+                    || doc.styles.resolve_para(prev).0.same_para_style_spacing.is_some())
+            {
+                cur.pending = gap;
+            } else {
+                cur.pending += if text_above { pp.space_before.max(pp.span_space_before) } else { pp.space_before };
             }
         }
         if let Some(cfg) = split_cfg

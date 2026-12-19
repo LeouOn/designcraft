@@ -5621,6 +5621,87 @@ fn vertical_text_keeps_its_full_cross_line_extent() {
 }
 
 #[test]
+fn an_earlier_inline_graphic_does_not_reserve_descent_on_the_last_text_line() {
+    use designcraft_doc::{AnchorPosition, AnchoredObject, Item, Leading, Shape};
+    let text = "Fog\u{2028}Sprig\u{2028}Gully";
+    let (mut d, sid, fid) = baseline_fit_doc(text, 100.0);
+    let square =
+        Item::new(ItemId(d.alloc()), d.default_layer(), Shape::Rectangle, designcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)));
+    let story = d.story_mut(sid).unwrap();
+    story.format_chars(0..text.len(), |f| f.over.leading = Some(Leading::Auto));
+    story.insert_object("Fog\u{2028}".len(), AnchoredObject::new(square, AnchorPosition::Inline { y_offset: 0.0 }));
+
+    let loose = compose_story(&d, sid, &ComposeOptions::default());
+    let lines = &loose.frames[0].lines;
+    assert!(lines[1].baseline - lines[0].baseline > lines[2].baseline - lines[1].baseline);
+    let last = &lines[2];
+    let bottom = last.baseline + last.descent / 2.0;
+    d.item_mut(fid).unwrap().path = designcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 200.0, bottom));
+    let tight = compose_story(&d, sid, &ComposeOptions::default());
+    assert!(!tight.is_overset());
+    assert_eq!(tight.frames[0].objects.len(), 1);
+    let end = tight.frames[0].lines.last().unwrap();
+    assert!(end.baseline < bottom && end.baseline + end.descent > bottom);
+}
+
+#[test]
+fn inline_auto_leading_keeps_the_gap_above_the_picture() {
+    use designcraft_doc::{AnchorPosition, AnchoredObject, Item, Leading, Shape};
+    let text = "Puff\nDrift\nPuff";
+    let size = 10.0;
+    let side = 24.0;
+    for offset in [-4.0, 0.0, 4.0] {
+        for at in [0, "Puff\n".len()] {
+            let (mut d, sid, fid) = baseline_fit_doc(text, 120.0);
+            let options = &mut d.item_mut(fid).unwrap().text_frame_mut().unwrap().options;
+            options.first_baseline = FirstBaseline::Leading;
+            options.first_baseline_min = 0.0;
+            let square = Item::new(
+                ItemId(d.alloc()),
+                d.default_layer(),
+                Shape::Rectangle,
+                designcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, side, side)),
+            );
+            let story = d.story_mut(sid).unwrap();
+            story.format_chars(0..text.len(), |f| {
+                f.over.size = Some(size);
+                f.over.leading = Some(Leading::Auto);
+            });
+            for p in &mut story.paras {
+                p.para.auto_leading = Some(1.6);
+            }
+            story.insert_object(at, AnchoredObject::new(square, AnchorPosition::Inline { y_offset: offset }));
+            let cs = compose_story(&d, sid, &ComposeOptions::default());
+            let frame = &cs.frames[0];
+            let pic = &frame.objects[0];
+            let above = if at == 0 { frame.columns[0].y0 } else { frame.lines[0].baseline };
+            let ordinary = frame.lines[2].baseline - frame.lines[1].baseline;
+            assert!((pic.origin.y - above - (ordinary - size)).abs() < 1e-6, "offset {offset}, byte {at}");
+        }
+    }
+}
+
+#[test]
+fn inline_picture_on_a_later_text_line_can_hang_below_the_frame() {
+    use designcraft_doc::{AnchorPosition, AnchoredObject, Item, Shape};
+    let text = "Fog\nSprig";
+    for offset in [0.0, -4.0] {
+        let (mut d, sid, _) = baseline_fit_doc(text, 21.0);
+        let square =
+            Item::new(ItemId(d.alloc()), d.default_layer(), Shape::Rectangle, designcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 8.0, 8.0)));
+        d.story_mut(sid).unwrap().insert_object(text.len(), AnchoredObject::new(square, AnchorPosition::Inline { y_offset: offset }));
+        let cs = compose_story(&d, sid, &ComposeOptions::default());
+        assert!(!cs.is_overset());
+        let frame = &cs.frames[0];
+        let line = &frame.lines[1];
+        let pic = &frame.objects[0];
+        assert!(line.baseline <= frame.columns[0].y1);
+        assert!(line.baseline + line.descent > frame.columns[0].y1);
+        assert!((pic.origin.y + pic.size.1 + offset - line.baseline).abs() < 1e-6);
+    }
+}
+
+#[test]
 fn inline_objects_still_clear_the_bottom_edge() {
     let (mut d, sid, _) = baseline_fit_doc("Text", 10.0);
     let it = designcraft_doc::Item::new(
@@ -11908,6 +11989,17 @@ fn anchored_wrap_that_moves_its_own_anchor_terminates() {
     let cs = compose_story(&d, sid, &ComposeOptions::default());
     assert!(cs.line_count() > 0);
     assert_eq!(cs.frames[0].objects.len(), 1);
+}
+
+#[test]
+fn same_style_spacing_on_the_incoming_paragraph_alone_preserves_space_before() {
+    let (mut d, sid, _) = baseline_fit_doc("Puff\nDrift\nHaze", 100.0);
+    let second = &mut d.story_mut(sid).unwrap().paras[1].para;
+    second.space_before = Some(8.0);
+    second.same_para_style_spacing = Some(Some(0.0));
+    let cs = compose_story(&d, sid, &ComposeOptions::default());
+    let lines = &cs.frames[0].lines;
+    assert!(lines[1].baseline - lines[0].baseline > lines[2].baseline - lines[1].baseline);
 }
 
 #[test]
