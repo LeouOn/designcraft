@@ -15,7 +15,7 @@ use craft_theme::variant::Tone;
 use craft_ui_panels::sections::{GroupBox, HeaderStrength, Section};
 use craft_ui_widgets::buttons::Button;
 use craft_ui_widgets::choice::{Checkbox, Radio, RadioGroup};
-use craft_ui_widgets::contract::{Bind, Politeness, Props as _, Show as _, ShowContainer as _, Sizing, announce};
+use craft_ui_widgets::contract::{Bind, Politeness, Props as _, Scroll, Show as _, ShowContainer as _, Sizing, announce};
 use craft_ui_widgets::display::{Shade, Text};
 use craft_ui_widgets::form::FieldGroup;
 use craft_ui_widgets::layout_components::{Row, Stack};
@@ -85,9 +85,25 @@ fn pdf_export(app: &mut DesignApp, ui: &mut Ui, d: &mut Dialog) -> Option<bool> 
     let tr = |s: &str| crate::i18n::tr(&lang, s).to_string();
     let standards = captioned(&lang, &[("none", "None"), ("x1a", "PDF/X-1a:2003"), ("x4", "PDF/X-4"), ("a2b", "PDF/A-2b")]);
     let flatteners = captioned(&lang, &[("", "None"), ("high", "High Resolution"), ("medium", "Medium Resolution"), ("low", "Low Resolution")]);
-    let layouts = app.session.active().map(|st| st.doc.layouts()).unwrap_or_default();
+    // Each layout's name and its pages as range text, written in the numbering the dialog sends as `pageNumbering`.
+    let numbering = super::typed_page_numbering(app);
+    let layouts: Vec<(String, String)> = app
+        .session
+        .active()
+        .map(|st| {
+            st.doc
+                .layouts()
+                .into_iter()
+                .map(|l| {
+                    let pages: Vec<usize> = (l.start..l.end).collect();
+                    let text = designcraft_doc::page_range::format_page_range(&st.doc, &pages, numbering);
+                    (l.name, text)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let layout_options: Vec<(String, String)> =
-        std::iter::once(("all".to_owned(), tr("All"))).chain(layouts.iter().map(|l| (l.name.clone(), l.name.clone()))).collect();
+        std::iter::once(("all".to_owned(), tr("All"))).chain(layouts.iter().map(|(name, _)| (name.clone(), name.clone()))).collect();
     // Pages of several documents of a book are merged, which keeps no standard and no tags. A range the engine rejects
     // is not known to be one document's pages, so nothing is offered for it either.
     let range = book_export_range(d);
@@ -100,7 +116,7 @@ fn pdf_export(app: &mut DesignApp, ui: &mut Ui, d: &mut Dialog) -> Option<bool> 
     // The fields as they were, to see a manual edit after the controls ran.
     let before = d.fields.clone();
     let mut preset_clicked = false;
-    Stack::new().id_salt("pdf_export").fill_width().show(ui, |ui, _| {
+    Stack::new().id_salt("pdf_export").fill_width().scroll(Scroll::vertical()).room_height(super::framework::body_room(ui)).show(ui, |ui, _| {
         GroupBox::new(tr("General"), None).id_salt("pdf_export_general").show(ui, |ui, _| {
             if merges {
                 note(ui, &tr(MERGE_NOTE));
@@ -123,8 +139,8 @@ fn pdf_export(app: &mut DesignApp, ui: &mut Ui, d: &mut Dialog) -> Option<bool> 
                             && !d.b("book")
                             && let Some(next) = picker(ui, "layout", &tr("Layout\u{2026}"), &tr("Layout\u{2026}"), &layout_options, false)
                         {
-                            let pages = match layouts.iter().find(|l| l.name == next) {
-                                Some(l) => format!("{}-{}", l.start.saturating_add(1), l.end),
+                            let pages = match layouts.iter().find(|(name, _)| *name == next) {
+                                Some((_, pages)) => pages.clone(),
                                 None => "all".to_owned(),
                             };
                             d.fields.insert("pages".into(), json!(pages));
@@ -382,9 +398,11 @@ fn print(app: &mut DesignApp, ui: &mut Ui, d: &mut Dialog) -> Option<bool> {
     let sequences = captioned(&lang, &[("all", "All"), ("odd", "Odd Pages"), ("even", "Even Pages")]);
     let scalings = captioned(&lang, &[("shrinkToFit", "Shrink to Fit"), ("exact", "Actual Size")]);
     // The shared print panel's words (craft-print `PrintWords`), so moving onto it changes no caption.
+    #[cfg(target_arch = "wasm32")]
     let sides = captioned(&lang, &[("default", "Printer default"), ("off", "One-sided"), ("longEdge", "Long edge"), ("shortEdge", "Short edge")]);
     let standards = captioned(&lang, &[("none", "None"), ("x1a", "PDF/X-1a:2003"), ("x4", "PDF/X-4")]);
     let flatteners = captioned(&lang, &[("", "None"), ("high", "High Resolution"), ("medium", "Medium Resolution"), ("low", "Low Resolution")]);
+    #[cfg(target_arch = "wasm32")]
     let printers: Vec<(String, String)> = d
         .fields
         .get("printers")
@@ -397,7 +415,11 @@ fn print(app: &mut DesignApp, ui: &mut Ui, d: &mut Dialog) -> Option<bool> {
     // Alternate layouts: the ones to print, all unless chosen.
     let chosen: Vec<String> = d.fields.get("layouts").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_else(|| layouts.clone());
     let mut next_chosen = chosen.clone();
-    Stack::new().id_salt("print").fill_width().show(ui, |ui, _| {
+    Stack::new().id_salt("print").fill_width().scroll(Scroll::vertical()).room_height(super::framework::body_room(ui)).show(ui, |ui, _| {
+        // The shared print panel: destination, copies, collation, two-sided, grayscale and paper.
+        #[cfg(not(target_arch = "wasm32"))]
+        super::print_controls::show(app, ui, d);
+        #[cfg(target_arch = "wasm32")]
         FieldGroup::new(tr("Print")).id_salt("print_fields").show(ui, |ui, _| {
             field(ui, &tr("Printer:"), "printer", |ui| {
                 if printers.is_empty() {
@@ -473,6 +495,7 @@ fn print(app: &mut DesignApp, ui: &mut Ui, d: &mut Dialog) -> Option<bool> {
         GroupBox::new(tr("Setup"), None).id_salt("print_setup").show(ui, |ui, _| {
             FieldGroup::new(tr("Setup")).id_salt("print_setup_fields").show(ui, |ui, _| {
                 field(ui, &tr("Scaling:"), "scaling", |ui| select(ui, d, "scaling", &tr("Scaling:"), &scalings, true));
+                #[cfg(target_arch = "wasm32")]
                 field(ui, &tr("Two-sided:"), "duplex", |ui| select(ui, d, "duplex", &tr("Two-sided:"), &sides, true));
             });
         });
@@ -519,7 +542,24 @@ fn print_booklet(app: &mut DesignApp, ui: &mut Ui, d: &mut Dialog) -> Option<boo
         .chain(std::iter::once(("custom".to_owned(), tr("Custom"))))
         .collect();
     let orientations = captioned(&lang, &[("portrait", "Portrait"), ("landscape", "Landscape")]);
+    let duplexes = captioned(
+        &lang,
+        &[("auto", "Automatic"), ("default", "Printer default"), ("off", "One-sided"), ("longEdge", "Long edge"), ("shortEdge", "Short edge")],
+    );
+    let destinations: Vec<(String, String)> = std::iter::once((String::new(), tr("PDF File")))
+        .chain(
+            d.fields.get("printers").and_then(Value::as_array).into_iter().flatten().filter_map(|v| v.as_str().map(|p| (p.to_owned(), p.to_owned()))),
+        )
+        .collect();
     Stack::new().id_salt("print_booklet").fill_width().show(ui, |ui, _| {
+        FieldGroup::new(tr("Destination")).id_salt("print_booklet_destination").show(ui, |ui, _| {
+            field(ui, &tr("Print To:"), "booklet_destination", |ui| select(ui, d, "destination", &tr("Print To:"), &destinations, true));
+            let printing = !d.s("destination").is_empty();
+            field(ui, &tr("Copies:"), "booklet_copies", |ui| {
+                text_chars(ui, d, "copies", &tr("Copies:"), printing, 6);
+            });
+            field(ui, &tr("Two-sided:"), "booklet_duplex", |ui| select(ui, d, "duplex", &tr("Two-sided:"), &duplexes, printing));
+        });
         FieldGroup::new(tr("Print Booklet")).id_salt("print_booklet_fields").show(ui, |ui, _| {
             field(ui, &tr("Booklet Type:"), "booklet_type", |ui| select(ui, d, "type", &tr("Booklet Type:"), &kinds, true));
             field(ui, &tr("Space Between Pages:"), "booklet_gap", |ui| {
@@ -542,6 +582,10 @@ fn print_booklet(app: &mut DesignApp, ui: &mut Ui, d: &mut Dialog) -> Option<boo
                 });
             });
             note(ui, &tr("Printer spreads larger than the paper are scaled down to fit, and each is centred on its sheet."));
+            // craft-print can't ask for a paper size per job yet (storytold/craft-libs#4859).
+            if !d.s("destination").is_empty() && !d.s("paper").is_empty() {
+                note(ui, &tr("The printer uses the paper set for it, not this size: set the same paper in its settings."));
+            }
         });
         let status = d.s("status");
         if !status.is_empty() {
@@ -624,6 +668,41 @@ mod tests {
         for (w, h) in sizes {
             assert!((w - a4.width).abs() < 0.5 && (h - a4.height).abs() < 0.5, "an A4 portrait sheet: {w} × {h}");
         }
+    }
+
+    /// Print Booklet's Print To picks a printer, with Copies and Two-sided, and the options it gives `file.printBooklet` name
+    /// that printer and the chosen duplex. (OK isn't pressed: it would submit the job.)
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn print_booklet_prints_to_the_chosen_printer() {
+        let mut app = kit::app(4, false);
+        crate::dialogs::open_print_booklet(&mut app, &json!({})).unwrap();
+        app.ui.dialog.as_mut().unwrap().fields.insert("printers".into(), json!(["Office"]));
+        let mut h = kit::harness(app);
+        let _ = h.get_by_role_and_label(Role::Dialog, "Print Booklet");
+        assert_eq!(crate::dialogs::print_booklet_params(kit::draft(&h)).unwrap().get("print"), None, "a PDF file is the default");
+        kit::pick(&mut h, "Print To:", "Office");
+        kit::pick(&mut h, "Two-sided:", "Short edge");
+        kit::type_and_commit(&mut h, "Copies:", 0, "2");
+        let params = crate::dialogs::print_booklet_params(kit::draft(&h)).unwrap();
+        assert_eq!(
+            (&params["print"], &params["printer"], &params["copies"], &params["duplex"]),
+            (&json!(true), &json!("Office"), &json!(2), &json!("shortEdge"))
+        );
+        let mut dry = params;
+        dry["dryRun"] = json!(true);
+        let r = h.state_mut().session.execute("file.printBooklet", &dry).unwrap();
+        let command: Vec<&str> = r["command"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(command.iter().any(|a| a.contains("Office")), "{command:?}");
+        assert!(command.iter().any(|a| a.ends_with("two-sided-short-edge") || a.ends_with("short-edge")), "{command:?}");
+        kit::type_and_commit(&mut h, "Copies:", 0, "0");
+        assert!(crate::dialogs::print_booklet_params(kit::draft(&h)).is_err(), "copies must be 1 or more");
+        kit::type_and_commit(&mut h, "Copies:", 0, "1000");
+        let e = crate::dialogs::print_booklet_params(kit::draft(&h)).unwrap_err();
+        assert!(e.contains("999"), "the refusal names the upper limit: {e}");
+        // The job can't choose the paper, so a chosen paper size says so.
+        kit::pick(&mut h, "Paper Size:", "A4");
+        let _ = h.get_by_label("The printer uses the paper set for it, not this size: set the same paper in its settings.");
     }
 
     /// Export PDF › Compression edits each class's fields in the draft: every control is named by its label and its class,
@@ -741,7 +820,9 @@ mod tests {
         crate::dialogs::open_print(&mut app);
         let mut h = kit::harness(app);
         let _ = h.get_by_role_and_label(Role::Dialog, "Print");
-        kit::type_and_commit(&mut h, "Copies:", 0, "2");
+        kit::type_and_commit(&mut h, "Copies", 0, "2");
+        kit::click(&mut h, CHECK, "Grayscale", 0);
+        kit::pick(&mut h, "Two-sided", "Short edge");
         kit::click(&mut h, RADIO, "Range:", 0);
         kit::type_and_commit(&mut h, "Pages:", 0, "1-3");
         kit::pick(&mut h, "Sequence:", "Odd Pages");
@@ -752,7 +833,6 @@ mod tests {
         kit::click(&mut h, CHECK, "Page Information", 0);
         kit::type_and_commit(&mut h, "Weight:", 0, "0.5 pt");
         kit::type_and_commit(&mut h, "Offset:", 0, "8 pt");
-        kit::pick(&mut h, "Two-sided:", "Short edge");
         kit::pick(&mut h, "Standard:", "PDF/X-4");
         kit::pick(&mut h, "Transparency Flattener:", "Medium Resolution");
         kit::click(&mut h, CHECK, "Compress images", 0);
@@ -762,6 +842,8 @@ mod tests {
             (d.s("copies"), d.s("range"), d.s("pages"), d.s("sequence"), d.b("reverseOrder"), d.s("scaling")),
             ("2".to_owned(), "range".to_owned(), "1-3".to_owned(), "odd".to_owned(), true, "exact".to_owned())
         );
+        assert_eq!(d.s("duplex"), "shortEdge");
+        assert!(d.b("grayscale"));
         assert_eq!(
             (d.b("bleed"), d.b("marksCrop"), d.b("marksBleed"), d.b("marksPageInfo"), d.s("standard"), d.s("flatten"), d.b("compressImages")),
             (true, true, false, true, "x4".to_owned(), "medium".to_owned(), true)
@@ -772,6 +854,7 @@ mod tests {
         assert_eq!(params["reverseOrder"], true);
         assert_eq!(params["scaling"], "exact");
         assert_eq!(params["duplex"], "shortEdge");
+        assert_eq!(params["grayscale"], true);
         assert_eq!(params["marks"], json!({"crop": true, "bleed": false, "pageInfo": true, "weight": 0.5, "offset": 8.0}));
         assert_eq!(params["bleed"], true);
         assert_eq!(params["standard"], "x4");
@@ -792,7 +875,6 @@ mod tests {
             );
             assert!(command.iter().any(|c| c.ends_with("two-sided-short-edge")), "the Two-sided choice must reach craft-print: {command:?}");
         }
-
         h.state_mut().ui.dialog.as_mut().unwrap().fields.insert("status".into(), json!("No printer is available"));
         kit::steps(&mut h, 3);
         let _ = h.get_by_label("No printer is available");

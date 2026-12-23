@@ -1,9 +1,80 @@
-use super::flatten::{rasterize_where, threaded};
+use super::flatten::{rasterize_where, threaded_within};
 use super::pdf::pages_param;
 use super::{Arc, Cow, EngineError, Result, Session, Value, bad, json, str_param};
 
 pub(super) fn print_booklet(s: &mut Session, p: &Value) -> Result<Value> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if booklet_print_requested(p)? {
+            let title = s.doc()?.doc.title.clone();
+            crate::cmd::print::build_job("file.printBooklet", &booklet_job_params(p, false), title, craft_print::backend())?;
+            return Err(bad("file.printBooklet", "printing isn't available on the web: export a PDF and print it"));
+        }
+        print_booklet_with(s, p)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    print_booklet_with(s, p, craft_print::submit)
+}
+
+/// Whether `p` asks for the booklet to be printed; `print` with a `path` is refused.
+fn booklet_print_requested(p: &Value) -> Result<bool> {
     const ID: &str = "file.printBooklet";
+    let print = match p.get("print") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(bad(ID, "`print` must be a boolean")),
+    };
+    let path = match p.get("path") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(_)) => true,
+        Some(_) => return Err(bad(ID, "`path` must be a string")),
+    };
+    if print && path {
+        return Err(bad(ID, "`path` and `print` can't be combined"));
+    }
+    if !print
+        && let Some(k) = ["printer", "copies", "collate", "duplex", "scaling", "grayscale", "driverOptions", "dryRun"]
+            .into_iter()
+            .find(|k| !matches!(p.get(*k), None | Some(Value::Null)))
+    {
+        return Err(bad(ID, format!("`{k}` is for printing: add `print: true`")));
+    }
+    Ok(print)
+}
+
+/// `p` with `duplex` set to a concrete value: "auto" (or none) is two-sided, flipping on the short
+/// edge of a landscape sheet and the long edge of a portrait one.
+fn booklet_job_params(p: &Value, landscape_sheet: bool) -> Value {
+    match p.get("duplex") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(d)) if d == "auto" => {}
+        Some(_) => return p.clone(),
+    }
+    crate::cmd::with_param(p, "duplex", json!(if landscape_sheet { "shortEdge" } else { "longEdge" }))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn print_booklet_with(
+    s: &mut Session,
+    p: &Value,
+    mut submit: impl FnMut(&[u8], &craft_print::Job) -> std::result::Result<String, craft_print::Error>,
+) -> Result<Value> {
+    print_booklet_impl(s, p, Some(&mut submit))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn print_booklet_with(s: &mut Session, p: &Value) -> Result<Value> {
+    print_booklet_impl(s, p)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type Submit<'a> = Option<&'a mut dyn FnMut(&[u8], &craft_print::Job) -> std::result::Result<String, craft_print::Error>>;
+
+fn print_booklet_impl(s: &mut Session, p: &Value, #[cfg(not(target_arch = "wasm32"))] submit: Submit<'_>) -> Result<Value> {
+    const ID: &str = "file.printBooklet";
+    // On the web `print_booklet` has already refused a print.
+    #[cfg(not(target_arch = "wasm32"))]
+    let print = booklet_print_requested(p)?;
     let kind = match str_param(p, "type").unwrap_or("saddleStitch") {
         "saddleStitch" => designcraft_pdf::BookletKind::SaddleStitch,
         "twoUpConsecutive" | "twoUp" => designcraft_pdf::BookletKind::TwoUpConsecutive,
@@ -12,18 +83,54 @@ pub(super) fn print_booklet(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let st = s.doc()?;
+    let space_between = p.get("spaceBetween").and_then(Value::as_f64).unwrap_or(0.0);
+    // Past the largest sheet a gap can only collapse the pages to nothing when fitted to a paper.
+    if space_between > 14_400.0 {
+        return Err(bad(ID, "`spaceBetween` is at most 14400 pt"));
+    }
     let paper = booklet_paper(p, &st.doc)?;
-    let opts =
-        designcraft_pdf::BookletOptions { kind, space_between: p.get("spaceBetween").and_then(Value::as_f64).unwrap_or(0.0), title: None, paper };
+    let mut notes = Vec::new();
+    let has = |key: &str| !matches!(p.get(key), None | Some(Value::Null));
+    if paper.is_none() && has("orientation") {
+        notes.push("`orientation` has no effect without `paper`: the sheet is the printer spread's own size".to_string());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let (job, dry_run) = if print {
+        let dry_run = crate::cmd::print::bool_opt(ID, p, "dryRun", false)?;
+        let landscape = paper.map_or_else(|| booklet_spread_is_landscape(&st.doc, space_between), |(w, h)| w > h);
+        let job = crate::cmd::print::build_job(ID, &booklet_job_params(p, landscape), st.doc.title.clone(), craft_print::backend())?;
+        // The job has no paper field: the printer feeds its own paper, whatever size the sheets are.
+        if paper.is_some() {
+            notes.push(
+                "the print job can't choose the paper: the printer uses its own paper setting, so set the same paper size on the printer".to_string(),
+            );
+        }
+        (Some(job), dry_run)
+    } else {
+        (None, false)
+    };
+    let opts = designcraft_pdf::BookletOptions { kind, space_between, title: None, paper };
     let r = designcraft_pdf::export_booklet(&crate::cmd::interchange::with_pdf_boxes(&st.doc), &s.cache, &opts)
         .map_err(|e| EngineError::Other(e.to_string()))?;
+    let mut warnings = r.warnings.clone();
+    warnings.extend(notes);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(job) = job {
+        let command = craft_print::command_preview(&job).map_err(|e| bad(ID, e.to_string()))?;
+        if !dry_run && let Some(submit) = submit {
+            submit(&r.bytes, &job).map_err(|e| bad(ID, e.to_string()))?;
+        }
+        return Ok(
+            json!({"printer": job.printer, "copies": job.copies, "sheets": r.pages, "bytes": r.bytes.len(), "command": command, "warnings": warnings}),
+        );
+    }
     match str_param(p, "path") {
         Some(path) => {
             #[cfg(not(target_arch = "wasm32"))]
             crate::io::write_file(path, &r.bytes).map_err(EngineError::Other)?;
-            Ok(json!({"path": path, "bytes": r.bytes.len(), "sheets": r.pages, "warnings": r.warnings}))
+            Ok(json!({"path": path, "bytes": r.bytes.len(), "sheets": r.pages, "warnings": warnings}))
         }
-        None => Ok(json!({"base64": crate::cmd::file::base64_encode(&r.bytes), "bytes": r.bytes.len(), "sheets": r.pages, "warnings": r.warnings})),
+        None => Ok(json!({"base64": crate::cmd::file::base64_encode(&r.bytes), "bytes": r.bytes.len(), "sheets": r.pages, "warnings": warnings})),
     }
 }
 
@@ -202,8 +309,9 @@ pub(super) fn export_html(s: &mut Session, p: &Value) -> Result<Value> {
         generic_families: generic_families(&st.doc),
     };
     let paged = with_xref_pages(&st.doc, &st.doc, &s.cache);
-    let (doc, warnings) = eps_previews(&paged);
+    let (doc, mut warnings) = eps_previews(&paged);
     let text = designcraft_epub::export_html(&doc, &opts);
+    warnings.extend(crate::cmd::buttons::export_warnings(&st.doc, designcraft_doc::ExportTarget::Html));
     match str_param(p, "path") {
         Some(path) => {
             #[cfg(not(target_arch = "wasm32"))]
@@ -216,6 +324,7 @@ pub(super) fn export_html(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn export_pptx(s: &mut Session, p: &Value) -> Result<Value> {
     const ID: &str = "file.exportPptx";
+    let p = &super::settings::page_numbering(s, ID, p)?;
     let st = s.doc()?;
     let line_breaks = match str_param(p, "lineBreaks") {
         None | Some("keep") => designcraft_pptx::LineBreaks::Keep,
@@ -230,11 +339,11 @@ pub(super) fn export_pptx(s: &mut Session, p: &Value) -> Result<Value> {
         created: None,
         embed_fonts: p.get("embedFonts").and_then(Value::as_bool).unwrap_or(false),
     };
-    // Object Export Options › Rasterize, and what PowerPoint has no objects for (a threaded frame
-    // stays text: a picture of it would drop the rest of its story).
+    // Object Export Options › Rasterize, and what PowerPoint has no objects for (a threaded frame,
+    // or an object holding one, stays as it is: a picture of it would drop the rest of its story).
     let auto = p.get("rasterize").and_then(Value::as_bool).unwrap_or(true);
     let (raster, rasterized) = rasterize_where(&st.doc, &s.cache, 300.0, true, |it| {
-        !threaded(&st.doc, it) && (it.export_options.rasterize || (auto && designcraft_pptx::needs_raster(&st.doc, it)))
+        !threaded_within(&st.doc, it, 0) && (it.export_options.rasterize || (auto && designcraft_pptx::needs_raster(&st.doc, it)))
     });
     let doc: &designcraft_doc::Document = raster.as_ref().unwrap_or(&st.doc);
     let mut r = designcraft_pptx::export_pptx(doc, &s.cache, &opts).map_err(|e| EngineError::Other(e.to_string()))?;
@@ -386,14 +495,15 @@ pub(super) fn export_epub(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let split = p.get("split").map(|v| epub_split_param("file.exportEpub", &st.doc, v)).transpose()?;
     // Object Export Options › Rasterize: those objects go in as images.
-    let (raster, _) = rasterize_where(&st.doc, &s.cache, 144.0, false, |it| it.export_options.rasterize && !threaded(&st.doc, it));
+    let (raster, _) = rasterize_where(&st.doc, &s.cache, 144.0, false, |it| it.export_options.rasterize && !threaded_within(&st.doc, it, 0));
     let epub_doc: &designcraft_doc::Document = raster.as_ref().unwrap_or(&st.doc);
     let fixed = p.get("fixedLayout").and_then(Value::as_bool).unwrap_or(false);
     let want_cover = p.get("cover").and_then(Value::as_bool).unwrap_or(false);
     let mut rr = designcraft_render::Renderer::new();
     rr.threads = designcraft_render::default_threads();
     let ropts = designcraft_render::RenderOptions { printing_only: true, ..Default::default() };
-    let mut warnings: Vec<String> = Vec::new();
+    let target = if fixed { designcraft_doc::ExportTarget::EpubFixed } else { designcraft_doc::ExportTarget::Epub };
+    let mut warnings: Vec<String> = crate::cmd::buttons::export_warnings(&st.doc, target);
     // A cover image file (PNG or JPEG), else the first page rendered when `cover` asks for it.
     let cover = match p.get("coverImage").and_then(Value::as_str).filter(|_| !fixed) {
         Some(path) => {
@@ -443,9 +553,11 @@ pub(super) fn export_epub(s: &mut Session, p: &Value) -> Result<Value> {
         return match p.get("path").and_then(Value::as_str) {
             Some(path) => {
                 write_file(path, &bytes)?;
-                Ok(serde_json::json!({"path": path, "bytes": bytes.len(), "pages": pages.len()}))
+                Ok(serde_json::json!({"path": path, "bytes": bytes.len(), "pages": pages.len(), "warnings": warnings}))
             }
-            None => Ok(serde_json::json!({"base64": crate::cmd::base64_encode(&bytes), "bytes": bytes.len(), "pages": pages.len()})),
+            None => {
+                Ok(serde_json::json!({"base64": crate::cmd::base64_encode(&bytes), "bytes": bytes.len(), "pages": pages.len(), "warnings": warnings}))
+            }
         };
     }
     let paged = with_xref_pages(epub_doc, &st.doc, &s.cache);
@@ -564,6 +676,60 @@ mod booklet_tests {
         let tight = sheet(&mut s, json!({"paper": "A4", "spaceBetween": 0}));
         assert!(gapped.0 > gapped.1, "a 630 pt wide spread takes landscape paper: {gapped:?}");
         assert!(tight.0 < tight.1, "a 600 pt wide spread under 620 pt pages takes portrait paper: {tight:?}");
+    }
+
+    /// Printing sends the booklet's PDF to one job; Automatic two-sided flips on the short edge of a
+    /// landscape sheet and the long edge of a portrait one, and an explicit choice wins.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn booklet_prints_as_one_two_sided_job() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"pages": 4})).unwrap();
+        let print = |s: &mut Session, p: serde_json::Value| {
+            let mut jobs = Vec::new();
+            let r = super::print_booklet_with(s, &p, |pdf, job| {
+                jobs.push((pdf.to_vec(), job.clone()));
+                Ok("ok".into())
+            });
+            (r, jobs)
+        };
+        let (r, jobs) = print(&mut s, json!({"print": true, "printer": "Office", "copies": 2}));
+        let r = r.unwrap();
+        assert_eq!(jobs.len(), 1);
+        let (pdf, job) = &jobs[0];
+        assert_eq!(designcraft_render::pdf_page_sizes(pdf).unwrap().len() as u64, r["sheets"].as_u64().unwrap());
+        assert_eq!((job.printer.as_deref(), job.copies), (Some("Office"), 2));
+        assert_eq!(job.duplex, Some(craft_print::Duplex::ShortEdge), "two portrait pages side by side make a landscape sheet");
+        assert!(r["command"].is_array() && r["bytes"].as_u64() == Some(pdf.len() as u64));
+        let (_, jobs) = print(&mut s, json!({"print": true, "paper": "A4", "orientation": "portrait", "duplex": "auto"}));
+        assert_eq!(jobs[0].1.duplex, Some(craft_print::Duplex::LongEdge));
+        let (_, jobs) = print(&mut s, json!({"print": true, "duplex": "off"}));
+        assert_eq!(jobs[0].1.duplex, Some(craft_print::Duplex::Off));
+        let (r, jobs) = print(&mut s, json!({"print": true, "dryRun": true}));
+        assert!(jobs.is_empty() && r.unwrap()["command"].is_array(), "a dry run submits nothing");
+        for dry in [json!("true"), json!(1)] {
+            let (r, jobs) = print(&mut s, json!({"print": true, "dryRun": dry}));
+            assert!(r.is_err() && jobs.is_empty(), "a dryRun that isn't a boolean is refused, not read as false");
+        }
+        let (r, _) = print(&mut s, json!({"print": true, "dryRun": true, "duplex": "sideways"}));
+        let e = r.unwrap_err().to_string();
+        assert!(e.contains("file.printBooklet") && e.contains("auto"), "{e}");
+        let (r, _) = print(&mut s, json!({"print": true, "dryRun": true, "paper": "A4"}));
+        let warned =
+            |r: &serde_json::Value, what: &str| r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains(what)));
+        assert!(warned(&r.unwrap(), "paper"), "a paper size can't be sent to the printer");
+        let (r, _) = print(&mut s, json!({"orientation": "portrait"}));
+        assert!(warned(&r.unwrap(), "orientation"), "an orientation without a paper is said to do nothing");
+        let (r, jobs) = print(&mut s, json!({"printer": "Office", "copies": 2}));
+        assert!(r.is_err() && jobs.is_empty(), "job options without `print` are refused, not dropped");
+        let (r, jobs) = print(&mut s, json!({"print": true, "path": "/tmp/x.pdf"}));
+        assert!(r.is_err() && jobs.is_empty(), "print and path don't combine");
+        let (r, jobs) = print(&mut s, json!({"print": true, "path": 42}));
+        assert!(r.is_err() && jobs.is_empty(), "a path that isn't a string is refused, not ignored");
+        let (r, _) = print(&mut s, json!({"paper": "A4", "spaceBetween": 1e308}));
+        assert!(r.is_err(), "a gap wider than any sheet is refused, not written as empty sheets");
+        let (r, jobs) = print(&mut s, json!({}));
+        assert!(r.unwrap()["base64"].is_string() && jobs.is_empty(), "without print the booklet is returned");
     }
 }
 

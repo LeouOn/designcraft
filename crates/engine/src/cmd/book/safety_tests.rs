@@ -1,4 +1,4 @@
-use super::{Book, ChapterBatch, MAX_BATCH_CHAPTERS, export_pdf_with, load, outside_book_folder, written_outside};
+use super::{Book, ChapterBatch, MAX_BATCH_CHAPTERS, export_pdf_with, load, load_hashed, outside_book_folder, written_outside};
 use crate::Session;
 use serde_json::json;
 use std::sync::Arc;
@@ -20,12 +20,13 @@ fn a_commit_failure_reports_the_completed_prefix_and_cleans_staging() {
     }
     let mut batch = ChapterBatch::new(3, "book.paginate").unwrap();
     for path in [&first, &second, &third] {
-        batch.stage(path.to_str().unwrap(), &changed).unwrap();
+        let (_, loaded) = load_hashed(path.to_str().unwrap()).unwrap();
+        batch.stage(path.to_str().unwrap(), &changed, loaded).unwrap();
     }
     let staging = batch.directory.path().to_path_buf();
     let mut calls = 0;
     let error = batch
-        .commit_with(|path, staged| {
+        .commit_with(|path, staged, _| {
             calls += 1;
             if path == second { Err(std::io::Error::other("synthetic disk full")) } else { crate::io::replace_with(path, staged) }
         })
@@ -41,6 +42,47 @@ fn a_commit_failure_reports_the_completed_prefix_and_cleans_staging() {
     assert_eq!(std::fs::read(second).unwrap(), old_bytes);
     assert_eq!(std::fs::read(third).unwrap(), old_bytes);
     assert!(!staging.exists(), "temporary chapter snapshots must be removed on a partial failure");
+}
+
+/// A chapter another session saves between the load and the commit keeps that session's bytes,
+/// and the batch stops there, naming the chapters it already replaced.
+#[test]
+fn a_chapter_changed_after_loading_is_not_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first.designcraft");
+    let second = dir.path().join("second.designcraft");
+    let third = dir.path().join("third.designcraft");
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    let old = (*s.doc().unwrap().doc).clone();
+    let mut changed = old.clone();
+    changed.sections.first_mut().unwrap().start_number = Some(9);
+    let old_bytes = designcraft_format::save(&old).unwrap();
+    for path in [&first, &second, &third] {
+        std::fs::write(path, &old_bytes).unwrap();
+    }
+    let mut batch = ChapterBatch::new(3, "book.paginate").unwrap();
+    for path in [&first, &second, &third] {
+        let (_, loaded) = load_hashed(path.to_str().unwrap()).unwrap();
+        batch.stage(path.to_str().unwrap(), &changed, loaded).unwrap();
+    }
+    let other_session = b"saved by another session";
+    let error = batch
+        .commit_with(|path, staged, unchanged| {
+            if path == second {
+                std::fs::write(path, other_session)?;
+            }
+            crate::io::replace_checked(path, staged, unchanged)
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("changed on disk during the update"), "{error}");
+    assert!(error.contains(second.to_str().unwrap()), "{error}");
+    let completed = error.split("completed chapter paths:").nth(1).unwrap();
+    assert_eq!(completed.trim(), format!("{:?}", [first.to_str().unwrap()]), "{error}");
+    assert_ne!(std::fs::read(&first).unwrap(), old_bytes, "the chapter before it was replaced");
+    assert_eq!(std::fs::read(&second).unwrap(), other_session);
+    assert_eq!(std::fs::read(&third).unwrap(), old_bytes);
 }
 
 #[test]
@@ -86,8 +128,12 @@ fn an_oversized_book_is_refused_before_its_chapters_are_checked() {
     let here = std::env::current_dir().unwrap();
     let away = here.parent().expect("the working directory has a parent").join("dc-book-away").join("mine.designcraft");
     let mut s = Session::new();
-    s.book =
-        Some(Book { path: "Guide.dcbook".into(), documents: vec![away.to_string_lossy().into_owned(); MAX_BATCH_CHAPTERS + 1], style_source: 0 });
+    s.book = Some(Book {
+        path: "Guide.dcbook".into(),
+        documents: vec![away.to_string_lossy().into_owned(); MAX_BATCH_CHAPTERS + 1],
+        style_source: 0,
+        ..Default::default()
+    });
     for command in ["book.paginate", "book.syncStyles", "book.outsideFolder"] {
         let error = s.execute(command, &json!({})).unwrap_err().to_string();
         assert!(error.contains("at most") && !error.contains("mine.designcraft"), "{command}: {error}");
@@ -105,7 +151,7 @@ fn a_relative_book_path_still_knows_which_chapters_are_beside_it() {
 
     // `dir/Guide.dcbook`: the folder was the relative "sub", which no absolute chapter starts
     // with, so every chapter was reported as outside the book's own folder.
-    let b = Book { path: "sub/Guide.dcbook".into(), documents: vec![beside.clone(), elsewhere.clone()], style_source: 0 };
+    let b = Book { path: "sub/Guide.dcbook".into(), documents: vec![beside.clone(), elsewhere.clone()], style_source: 0, ..Default::default() };
     assert_eq!(outside_book_folder(&b), vec![elsewhere.clone()], "only the chapter that really is elsewhere");
 
     // A bare name: the folder was empty, and every absolute path starts with an empty path, so
@@ -118,18 +164,19 @@ fn a_relative_book_path_still_knows_which_chapters_are_beside_it() {
     // test for a reason that has nothing to do with the code (noted in review).
     let outside = here.parent().expect("the working directory has a parent").join("dc-book-away");
     let away = outside.join("mine.designcraft").to_string_lossy().into_owned();
-    let b = Book { path: "Guide.dcbook".into(), documents: vec![beside.clone(), away.clone()], style_source: 0 };
+    let b = Book { path: "Guide.dcbook".into(), documents: vec![beside.clone(), away.clone()], style_source: 0, ..Default::default() };
     assert_eq!(outside_book_folder(&b), vec![away.clone()], "the chapter outside the working directory is reported");
 
     // `..` in the book's path: `std::path::absolute` keeps it while the chapters' resolution
     // folds it, so the folder was `here/sub/..` -- which `here/sub/ch1.designcraft` does not
     // start with, and every chapter was reported as outside (noted in review).
-    let b = Book { path: "sub/../sub/Guide.dcbook".into(), documents: vec![beside.clone(), elsewhere.clone()], style_source: 0 };
+    let b =
+        Book { path: "sub/../sub/Guide.dcbook".into(), documents: vec![beside.clone(), elsewhere.clone()], style_source: 0, ..Default::default() };
     assert_eq!(outside_book_folder(&b), vec![elsewhere.clone()], "the folder is folded as the chapters are");
 
     // And one that climbs out of the working directory: the chapter beside the book is now the
     // one outside, so the comparison is following the book rather than the working directory.
-    let b = Book { path: "../dc-book-away/Guide.dcbook".into(), documents: vec![beside.clone(), away], style_source: 0 };
+    let b = Book { path: "../dc-book-away/Guide.dcbook".into(), documents: vec![beside.clone(), away], style_source: 0, ..Default::default() };
     assert_eq!(outside_book_folder(&b), vec![beside], "the book's own folder is what counts");
 }
 
@@ -163,6 +210,7 @@ fn a_chapter_reached_through_a_link_is_judged_by_where_the_link_goes() {
             named(book.join("sub").join("not-yet.designcraft")),
         ],
         style_source: 0,
+        ..Default::default()
     };
     assert_eq!(outside_book_folder(&b), vec![linked, alias.clone()], "the two links out, and nothing that stays inside");
     // What is listed to ask about is the file that would be written: the link's target, not the
@@ -179,7 +227,7 @@ fn a_second_entry_with_the_source_path_is_still_written_and_listed() {
     let here = std::env::current_dir().unwrap();
     let away = here.parent().expect("the working directory has a parent").join("dc-book-away").join("mine.designcraft");
     let away = away.to_string_lossy().into_owned();
-    let b = Book { path: "Guide.dcbook".into(), documents: vec![away.clone(), away.clone()], style_source: 0 };
+    let b = Book { path: "Guide.dcbook".into(), documents: vec![away.clone(), away.clone()], style_source: 0, ..Default::default() };
     assert_eq!(written_outside(&b, "book.syncStyles").len(), 1, "only the entry that is not the source");
     assert_eq!(written_outside(&b, "book.paginate").len(), 2);
 }
